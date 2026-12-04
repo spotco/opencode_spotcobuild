@@ -11,6 +11,19 @@ export type ActionWatchdogDecisionInput = {
   aborted: boolean
 }
 
+export const OUTPUT_EXHAUSTION_RECOVERIES = 1
+
+export function outputExhaustionDecision(input: {
+  finish: string | undefined
+  recoveries: number
+  hasError: boolean
+  hasToolCalls: boolean
+}) {
+  if (input.finish !== "length" || input.hasError || input.hasToolCalls) return "continue" as const
+  if (input.recoveries < OUTPUT_EXHAUSTION_RECOVERIES) return "recover" as const
+  return "fail" as const
+}
+
 export function shouldTriggerActionWatchdog(input: ActionWatchdogDecisionInput) {
   return (
     input.enabled &&

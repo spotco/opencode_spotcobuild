@@ -82,9 +82,24 @@ function exponential(attempt: number, random: number) {
   return Math.ceil(base + base * RETRY_JITTER_FACTOR * random)
 }
 
+const DETERMINISTIC_TEMPLATE_PATTERNS = [
+  /Conflicting thinking settings/i,
+  /Jinja Exception/i,
+  /Unexpected reasoning effort/i,
+  /Unexpected enable_thinking/i,
+]
+
+function deterministicTemplateError(error: Err) {
+  if (!SessionV1.APIError.isInstance(error)) return false
+  const body = `${error.data.message ?? ""}\n${error.data.responseBody ?? ""}`
+  return DETERMINISTIC_TEMPLATE_PATTERNS.some((pattern) => pattern.test(body))
+}
+
 export function retryable(error: Err, provider: string) {
   // context overflow errors should not be retried
   if (SessionV1.ContextOverflowError.isInstance(error)) return undefined
+  // The same request will fail again. Retrying only burns the remote worker.
+  if (deterministicTemplateError(error)) return undefined
   if (SessionV1.APIError.isInstance(error)) {
     const status = error.data.statusCode
     // 5xx errors are transient server failures and should always be retried,

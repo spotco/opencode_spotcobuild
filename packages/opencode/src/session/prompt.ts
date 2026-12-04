@@ -57,11 +57,13 @@ import { SessionReminders } from "./reminders"
 import { SessionTools } from "./tools"
 import { LLMEvent } from "@opencode-ai/llm"
 import { Snapshot } from "@/snapshot"
+import { OutputLengthError } from "./message-error"
 import {
   ACTION_WATCHDOG_MARKER,
   VERIFICATION_MARKER,
   compactVerificationDiff,
   compactOriginalUserText,
+  outputExhaustionDecision,
   shouldTriggerActionWatchdog,
   shouldTriggerPostEditVerification,
   shouldStopPostEditVerificationTurn,
@@ -1097,6 +1099,7 @@ const layer = Layer.effect(
         let step = 0
         let actionSeen = false
         let actionWatchdogContinuations = 0
+        let outputExhaustionRecoveries = 0
         let verificationPasses = 0
         let verificationTurns = 0
         let verificationTriggered = false
@@ -1146,6 +1149,40 @@ const layer = Layer.effect(
             lastAssistantMsg?.parts.some(
               (part) => part.type === "tool" && !part.metadata?.providerExecuted && !isOrphanedInterruptedTool(part),
             ) ?? false
+
+          const exhaustion = outputExhaustionDecision({
+            finish: lastAssistant?.finish,
+            recoveries: outputExhaustionRecoveries,
+            hasError: Boolean(lastAssistant?.error),
+            hasToolCalls,
+          })
+          if (exhaustion === "recover" && lastAssistant?.parentID === lastUser.id) {
+            outputExhaustionRecoveries++
+            yield* Effect.logWarning("output limit reached before a complete answer", {
+              "session.id": sessionID,
+              recovery: outputExhaustionRecoveries,
+            })
+            yield* createUserMessage({
+              sessionID,
+              agent: lastUser.agent,
+              model: lastUser.model,
+              parts: [
+                {
+                  type: "text",
+                  synthetic: true,
+                  text: "The previous response hit the output limit before a complete answer or tool call. Continue from that partial result. Do not repeat the same analysis.",
+                },
+              ],
+            }).pipe(Effect.orDie)
+            continue
+          }
+          if (exhaustion === "fail" && lastAssistant && lastAssistant.parentID === lastUser.id) {
+            lastAssistant.error = new OutputLengthError({}).toObject()
+            yield* sessions.updateMessage(lastAssistant)
+            yield* events.publish(Session.Event.Error, { sessionID, error: lastAssistant.error })
+            yield* Effect.logWarning("output limit recovery exhausted", { "session.id": sessionID })
+            break
+          }
 
           if (
             lastAssistant?.finish &&

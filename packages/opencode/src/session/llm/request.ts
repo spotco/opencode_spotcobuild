@@ -56,6 +56,17 @@ export type Prepared = {
 const mergeOptions = (target: Record<string, any>, source: Record<string, any> | undefined): Record<string, any> =>
   mergeDeep(target, source ?? {}) as Record<string, any>
 
+const explicitThinkingDisabled = (source: Record<string, any> | undefined) => {
+  if (!source) return false
+  const kwargs = source.chat_template_kwargs
+  const args = source.chat_template_args
+  return (
+    source.enable_thinking === false ||
+    (kwargs && typeof kwargs === "object" && kwargs.enable_thinking === false) ||
+    (args && typeof args === "object" && args.enable_thinking === false)
+  )
+}
+
 export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: PrepareInput) {
   const isOpenaiOauth = input.provider.id === "openai" && input.auth?.type === "oauth"
   const runtimeSystem = [...input.system, ...(input.user.system ? [input.user.system] : [])].filter((x) => x).join("\n")
@@ -90,6 +101,13 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
         providerOptions: input.provider.options,
       })
   const options = mergeOptions(mergeOptions(mergeOptions(base, input.model.options), input.agent.options), variant)
+  // Compaction and other auxiliary agents disable thinking. A session variant
+  // still carries reasoning_effort, and Qwen4's template rejects that pair.
+  // The explicit thinking disable wins over effort inherited from another layer.
+  if (explicitThinkingDisabled(input.agent.options) && !explicitThinkingDisabled(variant)) {
+    delete options.reasoning_effort
+    delete options.reasoningEffort
+  }
   // Local OpenAI-compatible servers accept llama.cpp sampler fields both as
   // top-level chat-completions parameters and as provider-specific options.
   // Keep cloud-provider transforms untouched, but make the local profile's

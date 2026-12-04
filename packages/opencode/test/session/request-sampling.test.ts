@@ -75,6 +75,42 @@ describe("local sampler request wiring", () => {
     expect(result.params.options.repetition_penalty).toBe(1)
   })
 
+  test("drops inherited reasoning effort when the agent disables thinking", async () => {
+    const result = await Effect.runPromise(
+      LLMRequestPrep.prepare({
+        user: {
+          id: "msg_user-test",
+          sessionID: "ses_test",
+          role: "user",
+          time: { created: Date.now() },
+          agent: "compaction",
+          model: { providerID: "qwen4-local", modelID: "model", variant: "high" },
+        } as any,
+        sessionID: "ses_test",
+        model: {
+          ...model("qwen4-local", { temperature: 1, reasoning_effort: "high" }),
+          variants: { high: { reasoning_effort: "high" } },
+        },
+        agent: {
+          name: "compaction",
+          mode: "primary",
+          options: { chat_template_kwargs: { enable_thinking: false } },
+          permission: [],
+        } as any,
+        system: [],
+        messages: [{ role: "user", content: "Summarize" }],
+        tools: {},
+        provider: { id: "qwen4-local", options: {} } as any,
+        auth: undefined,
+        plugin,
+        flags: { outputTokenMax: 32000, client: "test" } as any,
+        isWorkflow: false,
+      }),
+    )
+    expect(result.params.options.chat_template_kwargs.enable_thinking).toBe(false)
+    expect(result.params.options.reasoning_effort).toBeUndefined()
+  })
+
   test("does not invent local top-level sampler defaults for cloud-compatible providers", async () => {
     const result = await prepare("cloud-compatible", { temperature: 0.2, top_k: 4, min_p: 0.1 })
     expect(result.params.temperature).toBeUndefined()

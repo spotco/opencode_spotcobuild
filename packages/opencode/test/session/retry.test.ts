@@ -272,6 +272,20 @@ describe("session.retry.retryable", () => {
     expect(SessionRetry.retryable(error, retryProvider)).toBeUndefined()
   })
 
+  test("does not retry a deterministic Jinja thinking conflict", () => {
+    const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
+      new SessionV1.APIError({
+        message: "Jinja Exception: Conflicting thinking settings: enable_thinking=false with reasoning_effort=high.",
+        isRetryable: true,
+        statusCode: 500,
+        responseBody:
+          '{"error":{"message":"Jinja Exception: Conflicting thinking settings: enable_thinking=false with reasoning_effort=high."}}',
+      }).toObject(),
+    )
+
+    expect(SessionRetry.retryable(error, retryProvider)).toBeUndefined()
+  })
+
   test("retries 500 errors even when isRetryable is false", () => {
     const error = Schema.decodeUnknownSync(SessionV1.APIError.Schema)(
       new SessionV1.APIError({
