@@ -170,7 +170,7 @@ describe("local sampler request wiring", () => {
     expect(result.params.temperature).toBe(1)
   })
 
-  test("drops camelCase reasoning effort when compaction disables thinking but keeps preserve_thinking", async () => {
+  test("sets reasoning effort off when compaction disables thinking and keeps preserve_thinking", async () => {
     const result = await Effect.runPromise(
       LLMRequestPrep.prepare({
         user: {
@@ -205,7 +205,7 @@ describe("local sampler request wiring", () => {
     )
     expect(result.params.options.chat_template_kwargs.enable_thinking).toBe(false)
     expect(result.params.options.chat_template_kwargs.preserve_thinking).toBe(true)
-    expect(result.params.options.reasoningEffort).toBeUndefined()
+    expect(result.params.options.reasoningEffort).toBe("off")
     expect(result.params.options.reasoning_effort).toBeUndefined()
     expect(result.params.temperature).toBe(1)
   })

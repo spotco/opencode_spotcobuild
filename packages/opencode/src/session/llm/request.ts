@@ -116,7 +116,9 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   // The explicit thinking disable wins over effort inherited from another layer.
   if (explicitThinkingDisabled(input.agent.options) && !explicitThinkingDisabled(variant)) {
     delete options.reasoning_effort
-    delete options.reasoningEffort
+    // Qwen4 rejects enable_thinking=false unless effort is off. A server started
+    // with a non-off default injects that default when the field is omitted.
+    options.reasoningEffort = "off"
   }
   // Local OpenAI-compatible servers accept llama.cpp sampler fields both as
   // top-level chat-completions parameters and as provider-specific options.
