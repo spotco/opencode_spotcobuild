@@ -24,6 +24,27 @@ export function outputExhaustionDecision(input: {
   return "fail" as const
 }
 
+// Rough prompt-size estimate used only to keep max_tokens inside the real context.
+// Four characters per token overestimates JSON, which shrinks the ceiling rather than overflowing it.
+export function estimateTextTokens(text: string) {
+  if (!text) return 0
+  return Math.ceil(text.length / 4)
+}
+
+export function boundOutputTokens(input: {
+  context: number
+  outputCeiling: number
+  promptTokens: number
+  headroom: number
+}) {
+  const ceiling = Math.max(1, Math.floor(input.outputCeiling))
+  if (!Number.isFinite(input.context) || input.context <= 0) return ceiling
+  const room =
+    Math.floor(input.context) - Math.max(0, Math.floor(input.promptTokens)) - Math.max(0, Math.floor(input.headroom))
+  if (room < 1) return 1
+  return Math.min(ceiling, room)
+}
+
 export function shouldTriggerActionWatchdog(input: ActionWatchdogDecisionInput) {
   return (
     input.enabled &&

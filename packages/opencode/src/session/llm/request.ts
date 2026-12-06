@@ -14,6 +14,7 @@ import { Effect, Record } from "effect"
 import { jsonSchema, tool as aiTool, type ModelMessage, type Tool } from "ai"
 import type { Plugin } from "@/plugin"
 import { mergeDeep } from "remeda"
+import { boundOutputTokens, estimateTextTokens } from "../small-model-behavior"
 
 const USER_AGENT = `opencode/${InstallationVersion}`
 const RUNTIME_SYSTEM_MARKER = "{{SPOTCOBUILD_RUNTIME_SYSTEM}}"
@@ -101,6 +102,15 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
         providerOptions: input.provider.options,
       })
   const options = mergeOptions(mergeOptions(mergeOptions(base, input.model.options), input.agent.options), variant)
+  // The OpenAI-compatible SDK maps camelCase reasoningEffort onto the body field
+  // and then overwrites a snake_case reasoning_effort key with that value.
+  // Copy the snake_case profile setting before any deletion so it survives.
+  const explicitLocalLlama =
+    input.model.api.npm === "@ai-sdk/openai-compatible" &&
+    (input.model.providerID.endsWith("-local") || input.model.providerID === "spotco-colab")
+  if (explicitLocalLlama && options.reasoningEffort == null && typeof options.reasoning_effort === "string") {
+    options.reasoningEffort = options.reasoning_effort
+  }
   // Compaction and other auxiliary agents disable thinking. A session variant
   // still carries reasoning_effort, and Qwen4's template rejects that pair.
   // The explicit thinking disable wins over effort inherited from another layer.
@@ -113,8 +123,7 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   // Keep cloud-provider transforms untouched, but make the local profile's
   // intended recipe explicit in the request object so it is observable and
   // cannot be silently lost between config generation and the SDK call.
-  const isLocalSampling =
-    input.model.api.npm === "@ai-sdk/openai-compatible" && input.model.providerID.endsWith("-local")
+  const isLocalSampling = explicitLocalLlama
   const localSampling = isLocalSampling
     ? {
         temperature: numberOption(options, "temperature"),
@@ -146,12 +155,39 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
         ]
 
   const providerMax = ProviderTransform.maxOutputTokens(input.model, input.flags.outputTokenMax)
-  const seedMaxOutputTokens =
+  let seedMaxOutputTokens =
     input.maxOutputTokens === undefined
       ? providerMax
       : providerMax === undefined || providerMax === null
         ? input.maxOutputTokens
         : Math.min(input.maxOutputTokens, providerMax)
+  let outputBound: number | undefined
+  if (options.spotco_bound_output === true && input.model.limit.context > 0) {
+    delete options.spotco_bound_output
+    const headroom = numberOption(options, "spotco_context_headroom") ?? 4096
+    delete options.spotco_context_headroom
+    let messageChars = 0
+    try {
+      messageChars = JSON.stringify(input.messages).length
+    } catch {
+      messageChars = 4096
+    }
+    const promptTokens =
+      estimateTextTokens(input.system.join("\n")) +
+      Math.ceil(messageChars / 4) +
+      Object.keys(input.tools).length * 256
+    outputBound = boundOutputTokens({
+      context: input.model.limit.context,
+      outputCeiling: seedMaxOutputTokens ?? input.model.limit.output,
+      promptTokens,
+      headroom,
+    })
+    seedMaxOutputTokens =
+      seedMaxOutputTokens === undefined ? outputBound : Math.min(seedMaxOutputTokens, outputBound)
+  } else {
+    delete options.spotco_bound_output
+    delete options.spotco_context_headroom
+  }
 
   const params = yield* input.plugin.trigger(
     "chat.params",
@@ -183,6 +219,12 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
       clamped = Math.min(clamped, providerMax)
     }
     ;(params as { maxOutputTokens?: number }).maxOutputTokens = clamped
+  }
+  if (outputBound !== undefined) {
+    ;(params as { maxOutputTokens?: number }).maxOutputTokens = Math.min(
+      params.maxOutputTokens ?? outputBound,
+      outputBound,
+    )
   }
 
   const { headers } = yield* input.plugin.trigger(
