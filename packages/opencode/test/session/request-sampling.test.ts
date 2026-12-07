@@ -376,7 +376,7 @@ describe("local sampler request wiring", () => {
     const qwen = createOpenAICompatible({
       name: "spotco-colab",
       baseURL: "http://127.0.0.1:18101/v1",
-      fetch: async (_url, init) => {
+      fetch: (async (_url: URL | RequestInfo, init?: RequestInit) => {
         qwenBody = JSON.parse(String(init?.body))
         return new Response(
           JSON.stringify({
@@ -386,7 +386,7 @@ describe("local sampler request wiring", () => {
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         )
-      },
+      }) as typeof fetch,
     })
     await qwen.languageModel("qwen4-35b-a3b").doGenerate({
       prompt: [{ role: "user", content: [{ type: "text", text: "Summarize" }] }],
@@ -440,7 +440,7 @@ describe("local sampler request wiring", () => {
     let geminiBody: any
     const google = createGoogleGenerativeAI({
       apiKey: "test",
-      fetch: async (_url, init) => {
+      fetch: (async (_url: URL | RequestInfo, init?: RequestInit) => {
         geminiBody = JSON.parse(String(init?.body))
         return new Response(
           JSON.stringify({
@@ -449,12 +449,16 @@ describe("local sampler request wiring", () => {
           }),
           { status: 200, headers: { "content-type": "application/json" } },
         )
-      },
+      }) as typeof fetch,
     })
-    await google.languageModel("gemini-2.5-pro").doGenerate({
-      prompt: [{ role: "user", content: [{ type: "text", text: "Summarize" }] }],
-      providerOptions: ProviderTransform.providerOptions(geminiModel, geminiPrepared.params.options),
-    } as any).catch(() => undefined)
+    try {
+      await google.languageModel("gemini-2.5-pro").doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "Summarize" }] }],
+        providerOptions: ProviderTransform.providerOptions(geminiModel, geminiPrepared.params.options),
+      } as any)
+    } catch {
+      // The captured body is the assertion. Response parsing is not.
+    }
     expect(geminiBody.generationConfig.thinkingConfig).toEqual({ includeThoughts: true })
     expect(JSON.stringify(geminiBody)).not.toContain("reasoning_effort")
     expect(JSON.stringify(geminiBody)).not.toContain('"off"')
