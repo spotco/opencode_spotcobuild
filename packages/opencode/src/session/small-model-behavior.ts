@@ -24,11 +24,37 @@ export function outputExhaustionDecision(input: {
   return "fail" as const
 }
 
-// Rough prompt-size estimate used only to keep max_tokens inside the real context.
-// Four characters per token overestimates JSON, which shrinks the ceiling rather than overflowing it.
+// Client-side size estimate used only to keep max_tokens inside the context.
+// This process does not have the model's tokenizer. Four characters per token
+// is the loose text estimate. Assembled JSON and tool schemas use three
+// characters per token so the ceiling shrinks before a server rejection.
+export const MIN_USEFUL_OUTPUT_TOKENS = 64
+
 export function estimateTextTokens(text: string) {
   if (!text) return 0
   return Math.ceil(text.length / 4)
+}
+
+export function estimateAssembledPromptTokens(input: {
+  messages: unknown
+  tools: Record<string, { description?: string; inputSchema?: unknown }>
+}) {
+  let messageChars = 0
+  try {
+    messageChars = JSON.stringify(input.messages).length
+  } catch {
+    messageChars = 4096
+  }
+  let toolChars = 0
+  for (const [name, tool] of Object.entries(input.tools ?? {})) {
+    toolChars += name.length + (tool?.description?.length ?? 0)
+    try {
+      toolChars += JSON.stringify(tool?.inputSchema ?? {}).length
+    } catch {
+      toolChars += 512
+    }
+  }
+  return Math.ceil(messageChars / 3) + Math.ceil(toolChars / 3)
 }
 
 export function boundOutputTokens(input: {
@@ -41,7 +67,7 @@ export function boundOutputTokens(input: {
   if (!Number.isFinite(input.context) || input.context <= 0) return ceiling
   const room =
     Math.floor(input.context) - Math.max(0, Math.floor(input.promptTokens)) - Math.max(0, Math.floor(input.headroom))
-  if (room < 1) return 1
+  if (room < MIN_USEFUL_OUTPUT_TOKENS) return 0
   return Math.min(ceiling, room)
 }
 

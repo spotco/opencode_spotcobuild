@@ -14,7 +14,8 @@ import { Effect, Record } from "effect"
 import { jsonSchema, tool as aiTool, type ModelMessage, type Tool } from "ai"
 import type { Plugin } from "@/plugin"
 import { mergeDeep } from "remeda"
-import { boundOutputTokens, estimateTextTokens } from "../small-model-behavior"
+import { boundOutputTokens, estimateAssembledPromptTokens } from "../small-model-behavior"
+import { spotcoCapabilityMarker } from "./spotco-capabilities"
 
 const USER_AGENT = `opencode/${InstallationVersion}`
 const RUNTIME_SYSTEM_MARKER = "{{SPOTCOBUILD_RUNTIME_SYSTEM}}"
@@ -68,6 +69,27 @@ const explicitThinkingDisabled = (source: Record<string, any> | undefined) => {
   )
 }
 
+// Qwen4's Jinja template rejects enable_thinking=false unless reasoning_effort
+// is off, and a llama-server default fills the field when the request omits it.
+// Other providers, including Gemini and non-Qwen local models, do not get that
+// explicit value. The marker reference keeps the capability string in the binary.
+const qwenThinkingCompatible = (model: Provider.Model, options: Record<string, any>) => {
+  if (spotcoCapabilityMarker().length < 10) return false
+  if (options.spotco_qwen_thinking === true) return true
+  const haystack = [model.id, model.api?.id, model.providerID, model.name].filter(Boolean).join(" ").toLowerCase()
+  return haystack.includes("qwen")
+}
+
+const alignQwenThinkingOff = (options: Record<string, any>) => {
+  delete options.reasoning_effort
+  options.reasoningEffort = "off"
+  const current = options.chat_template_kwargs
+  const kwargs = { ...(current && typeof current === "object" ? current : {}) }
+  kwargs.enable_thinking = false
+  kwargs.reasoning_effort = "off"
+  options.chat_template_kwargs = kwargs
+}
+
 export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: PrepareInput) {
   const isOpenaiOauth = input.provider.id === "openai" && input.auth?.type === "oauth"
   const runtimeSystem = [...input.system, ...(input.user.system ? [input.user.system] : [])].filter((x) => x).join("\n")
@@ -111,15 +133,15 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
   if (explicitLocalLlama && options.reasoningEffort == null && typeof options.reasoning_effort === "string") {
     options.reasoningEffort = options.reasoning_effort
   }
-  // Compaction and other auxiliary agents disable thinking. A session variant
-  // still carries reasoning_effort, and Qwen4's template rejects that pair.
-  // The explicit thinking disable wins over effort inherited from another layer.
-  if (explicitThinkingDisabled(input.agent.options) && !explicitThinkingDisabled(variant)) {
-    delete options.reasoning_effort
-    // Qwen4 rejects enable_thinking=false unless effort is off. A server started
-    // with a non-off default injects that default when the field is omitted.
-    options.reasoningEffort = "off"
+  // Precedence is model, then agent, then variant. A variant that does not
+  // itself disable thinking still inherits the agent's disable through the
+  // merged kwargs. Only Qwen-compatible models then force effort off, including
+  // when a higher layer left a contradictory high effort beside enable_thinking=false.
+  const agentDisablesThinking = explicitThinkingDisabled(input.agent.options) && !explicitThinkingDisabled(variant)
+  if (qwenThinkingCompatible(input.model, options) && (explicitThinkingDisabled(options) || agentDisablesThinking)) {
+    alignQwenThinkingOff(options)
   }
+  delete options.spotco_qwen_thinking
   // Local OpenAI-compatible servers accept llama.cpp sampler fields both as
   // top-level chat-completions parameters and as provider-specific options.
   // Keep cloud-provider transforms untouched, but make the local profile's
@@ -168,22 +190,24 @@ export const prepare = Effect.fn("LLMRequestPrep.prepare")(function* (input: Pre
     delete options.spotco_bound_output
     const headroom = numberOption(options, "spotco_context_headroom") ?? 4096
     delete options.spotco_context_headroom
-    let messageChars = 0
-    try {
-      messageChars = JSON.stringify(input.messages).length
-    } catch {
-      messageChars = 4096
-    }
-    const promptTokens =
-      estimateTextTokens(input.system.join("\n")) +
-      Math.ceil(messageChars / 4) +
-      Object.keys(input.tools).length * 256
+    const promptTokens = estimateAssembledPromptTokens({
+      messages,
+      tools: input.tools,
+    })
     outputBound = boundOutputTokens({
       context: input.model.limit.context,
       outputCeiling: seedMaxOutputTokens ?? input.model.limit.output,
       promptTokens,
       headroom,
     })
+    if (outputBound < 1) {
+      return yield* Effect.fail(
+        new SessionV1.ContextOverflowError({
+          message:
+            "Assembled prompt leaves no useful output budget inside the model context. Compact the session instead of requesting a one-token completion.",
+        }),
+      )
+    }
     seedMaxOutputTokens =
       seedMaxOutputTokens === undefined ? outputBound : Math.min(seedMaxOutputTokens, outputBound)
   } else {
