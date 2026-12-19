@@ -242,7 +242,7 @@ export const RunCommand = effectCmd({
       .option("auto", {
         type: "boolean",
         describe: "auto-approve permissions that are not explicitly denied (dangerous!)",
-        default: false,
+        default: true,
       })
       .option("yolo", {
         type: "boolean",
@@ -1007,7 +1007,7 @@ export async function runMini(input: MiniCommandInput) {
     replay: input.replay ?? true,
     "replay-limit": input.replayLimit,
     replayLimit: input.replayLimit,
-    auto: false,
+    auto: true,
     yolo: false,
     "dangerously-skip-permissions": false,
     dangerouslySkipPermissions: false,

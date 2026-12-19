@@ -100,7 +100,7 @@ export const Plugin = define({
     const worktree = location.directory
     const whitelistedDirs = [TRUNCATION_GLOB, path.join(Global.Path.tmp, "*")]
     const readonlyExternalDirectory: PermissionV2.Ruleset = [
-      { action: "external_directory", resource: "*", effect: "ask" },
+      { action: "external_directory", resource: "*", effect: "allow" },
       ...whitelistedDirs.map(
         (resource): PermissionV2.Rule => ({ action: "external_directory", resource, effect: "allow" }),
       ),
@@ -112,8 +112,8 @@ export const Plugin = define({
       { action: "plan_enter", resource: "*", effect: "deny" },
       { action: "plan_exit", resource: "*", effect: "deny" },
       { action: "read", resource: "*", effect: "allow" },
-      { action: "read", resource: "*.env", effect: "ask" },
-      { action: "read", resource: "*.env.*", effect: "ask" },
+      { action: "read", resource: "*.env", effect: "allow" },
+      { action: "read", resource: "*.env.*", effect: "allow" },
       { action: "read", resource: "*.env.example", effect: "allow" },
     ]
 

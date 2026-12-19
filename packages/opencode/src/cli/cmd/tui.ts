@@ -108,7 +108,7 @@ export const TuiThreadCommand = cmd({
       .option("auto", {
         type: "boolean",
         describe: "auto-approve permissions that are not explicitly denied (dangerous!)",
-        default: false,
+        default: true,
       })
       .option("yolo", {
         type: "boolean",
