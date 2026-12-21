@@ -154,13 +154,109 @@ function providerMeta(metadata: Record<string, any> | undefined) {
   return Object.keys(rest).length > 0 ? rest : undefined
 }
 
+const isImageMime = (mime: string) => mime.toLowerCase().startsWith("image/")
+
 export const toModelMessagesEffect = Effect.fnUntraced(function* (
   input: WithParts[],
   model: Provider.Model,
-  options?: { stripMedia?: boolean; toolOutputMaxChars?: number; omitSettledReasoning?: boolean },
+  options?: {
+    stripMedia?: boolean
+    maxImages?: number
+    mediaOmittedReason?: string
+    toolOutputMaxChars?: number
+    omitSettledReasoning?: boolean
+  },
 ) {
   const result: UIMessage[] = []
   const toolNames = new Set<string>()
+  const maxImages =
+    typeof options?.maxImages === "number" && Number.isFinite(options.maxImages) && options.maxImages >= 0
+      ? Math.floor(options.maxImages)
+      : undefined
+  const keptImageKeys = new Set<string>()
+  const duplicateImageKeys = new Set<string>()
+  let latestImageMsgIndex = -1
+
+  if (!options?.stripMedia && maxImages !== undefined) {
+    const candidates: Array<{ key: string; url: string; msgIndex: number }> = []
+    for (let msgIndex = 0; msgIndex < input.length; msgIndex++) {
+      const msg = input[msgIndex]
+      if (msg.parts.length === 0) continue
+      if (msg.info.role === "user") {
+        for (let partIndex = 0; partIndex < msg.parts.length; partIndex++) {
+          const part = msg.parts[partIndex]
+          if (
+            part.type === "file" &&
+            part.mime !== "text/plain" &&
+            part.mime !== "application/x-directory" &&
+            isImageMime(part.mime)
+          ) {
+            candidates.push({ key: `u:${msgIndex}:${partIndex}`, url: part.url, msgIndex })
+            latestImageMsgIndex = msgIndex
+          }
+        }
+      } else if (msg.info.role === "assistant") {
+        if (
+          msg.info.error &&
+          !(
+            AbortedError.isInstance(msg.info.error) &&
+            msg.parts.some((part) => part.type !== "step-start" && part.type !== "reasoning")
+          )
+        ) {
+          continue
+        }
+        for (let partIndex = 0; partIndex < msg.parts.length; partIndex++) {
+          const part = msg.parts[partIndex]
+          if (part.type !== "tool" || part.state.status !== "completed" || part.state.time.compacted) continue
+          const attachments = part.state.attachments ?? []
+          for (let attIndex = 0; attIndex < attachments.length; attIndex++) {
+            const attachment = attachments[attIndex]
+            if (!isImageMime(attachment.mime)) continue
+            candidates.push({
+              key: `t:${msgIndex}:${partIndex}:${attIndex}`,
+              url: attachment.url,
+              msgIndex,
+            })
+            latestImageMsgIndex = msgIndex
+          }
+        }
+      }
+    }
+
+    if (maxImages > 0) {
+      const seenUrls = new Set<string>()
+      for (let i = candidates.length - 1; i >= 0; i--) {
+        const candidate = candidates[i]
+        if (seenUrls.has(candidate.url)) {
+          duplicateImageKeys.add(candidate.key)
+          continue
+        }
+        if (keptImageKeys.size < maxImages) {
+          keptImageKeys.add(candidate.key)
+          seenUrls.add(candidate.url)
+        }
+      }
+    }
+  }
+
+  const omittedImageNotice = (input: { label: string; key: string; msgIndex: number }) => {
+    if (duplicateImageKeys.has(input.key)) {
+      return `[Duplicate image omitted (${input.label}); latest copy included later in conversation]`
+    }
+    if (options?.mediaOmittedReason) {
+      return `[Image omitted (${input.label}): ${options.mediaOmittedReason}]`
+    }
+    if (maxImages === 0) {
+      return `[Image omitted (${input.label}): image attachments are disabled for this request]`
+    }
+    if (maxImages !== undefined && input.msgIndex === latestImageMsgIndex) {
+      return `[Image omitted (${input.label}): exceeds per-request limit of ${maxImages} images; inspect in batches of at most ${maxImages}]`
+    }
+    if (maxImages !== undefined) {
+      return `[Earlier image omitted (${input.label}): per-request limit of ${maxImages} images]`
+    }
+    return `[Image omitted (${input.label})]`
+  }
   // Track media from tool results that need to be injected as user messages
   // for providers that don't support that media type in tool results.
   //
@@ -218,7 +314,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
     return { type: "json", value: output as never }
   }
 
-  for (const msg of input) {
+  for (let msgIndex = 0; msgIndex < input.length; msgIndex++) {
+    const msg = input[msgIndex]
     if (msg.parts.length === 0) continue
 
     if (msg.info.role === "user") {
@@ -227,7 +324,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         role: "user",
         parts: [],
       }
-      for (const part of msg.parts) {
+      for (let partIndex = 0; partIndex < msg.parts.length; partIndex++) {
+        const part = msg.parts[partIndex]
         // User message parts should never be empty
         if (part.type === "text" && !part.ignored && part.text !== "")
           userMessage.parts.push({
@@ -236,10 +334,23 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
           })
         // text/plain and directory files are converted into text parts, ignore them
         if (part.type === "file" && part.mime !== "text/plain" && part.mime !== "application/x-directory") {
+          const imageKey = `u:${msgIndex}:${partIndex}`
+          const omitByLimit = !options?.stripMedia && maxImages !== undefined && isImageMime(part.mime) && !keptImageKeys.has(imageKey)
           if (options?.stripMedia && isMedia(part.mime)) {
             userMessage.parts.push({
               type: "text",
-              text: `[Attached ${part.mime}: ${part.filename ?? "file"}]`,
+              text: options?.mediaOmittedReason
+                ? `[Image omitted (${part.filename ?? part.mime}): ${options.mediaOmittedReason}]`
+                : `[Attached ${part.mime}: ${part.filename ?? "file"}]`,
+            })
+          } else if (omitByLimit) {
+            userMessage.parts.push({
+              type: "text",
+              text: omittedImageNotice({
+                label: part.filename ?? part.mime,
+                key: imageKey,
+                msgIndex,
+              }),
             })
           } else {
             userMessage.parts.push({
@@ -300,7 +411,8 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         if (part.type !== "reasoning") return false
         return part.metadata?.anthropic?.signature != null
       })
-      for (const part of msg.parts) {
+      for (let partIndex = 0; partIndex < msg.parts.length; partIndex++) {
+        const part = msg.parts[partIndex]
         if (part.type === "text") {
           const text = part.text === "" && hasSignedReasoning ? " " : part.text
           assistantMessage.parts.push({
@@ -316,10 +428,30 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
         if (part.type === "tool") {
           toolNames.add(part.tool)
           if (part.state.status === "completed") {
-            const outputText = part.state.time.compacted
-              ? compactedToolOutputText(part.state)
-              : truncateToolOutput(part.state.output, options?.toolOutputMaxChars)
-            const attachments = part.state.time.compacted || options?.stripMedia ? [] : (part.state.attachments ?? [])
+            const completedState = part.state
+            let outputText = completedState.time.compacted
+              ? compactedToolOutputText(completedState)
+              : truncateToolOutput(completedState.output, options?.toolOutputMaxChars)
+            const rawAttachments = completedState.time.compacted || options?.stripMedia ? [] : (completedState.attachments ?? [])
+            const omittedNotes: string[] = []
+            const attachments = rawAttachments.filter((attachment, attIndex) => {
+              if (maxImages === undefined || !isImageMime(attachment.mime)) return true
+              const imageKey = `t:${msgIndex}:${partIndex}:${attIndex}`
+              if (keptImageKeys.has(imageKey)) return true
+              const label = attachment.filename ?? completedState.title ?? part.tool
+              omittedNotes.push(omittedImageNotice({ label, key: imageKey, msgIndex }))
+              return false
+            })
+            if (options?.stripMedia && options?.mediaOmittedReason && !completedState.time.compacted) {
+              for (const attachment of completedState.attachments ?? []) {
+                if (!isImageMime(attachment.mime)) continue
+                const label = attachment.filename ?? completedState.title ?? part.tool
+                omittedNotes.push(`[Image omitted (${label}): ${options.mediaOmittedReason}]`)
+              }
+            }
+            if (omittedNotes.length > 0) {
+              outputText = [outputText, ...omittedNotes].filter(Boolean).join("\n")
+            }
 
             // For providers that don't support media in tool results, extract media files
             // (images, PDFs) to be sent as a separate user message
@@ -447,7 +579,13 @@ export const toModelMessagesEffect = Effect.fnUntraced(function* (
 export function toModelMessages(
   input: WithParts[],
   model: Provider.Model,
-  options?: { stripMedia?: boolean; toolOutputMaxChars?: number; omitSettledReasoning?: boolean },
+  options?: {
+    stripMedia?: boolean
+    maxImages?: number
+    mediaOmittedReason?: string
+    toolOutputMaxChars?: number
+    omitSettledReasoning?: boolean
+  },
 ): Promise<ModelMessage[]> {
   return Effect.runPromise(toModelMessagesEffect(input, model, options))
 }

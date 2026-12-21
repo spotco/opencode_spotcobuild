@@ -1548,6 +1548,134 @@ describe("session.message-v2.toModelMessage", () => {
       },
     ])
   })
+
+  test("applies maxImages sliding window and deduplication across multi-turn tool attachments", async () => {
+    const compatModel: Provider.Model = {
+      ...model,
+      api: { ...model.api, npm: "@ai-sdk/openai-compatible" },
+      capabilities: {
+        ...model.capabilities,
+        attachment: true,
+        input: { ...model.capabilities.input, image: true },
+      },
+    }
+    const imgA = "data:image/png;base64,AAAA"
+    const imgB = "data:image/png;base64,BBBB"
+    const imgC = "data:image/png;base64,CCCC"
+
+    const makeReadTurn = (
+      id: string,
+      parent: string,
+      calls: Array<{ callID: string; title: string; url: string }>,
+    ): SessionV1.WithParts => ({
+      info: { ...assistantInfo(id, parent), finish: "tool-calls" } as SessionV1.Assistant,
+      parts: calls.map((c, idx) => ({
+        ...basePart(id, `${id}-p${idx}`),
+        type: "tool",
+        tool: "read",
+        callID: c.callID,
+        state: {
+          status: "completed",
+          input: { filePath: c.title },
+          output: "Image read successfully",
+          title: c.title,
+          metadata: {},
+          time: { start: 1, end: 2 },
+          attachments: [
+            {
+              ...basePart(id, `${id}-a${idx}`),
+              type: "file",
+              mime: "image/png",
+              filename: c.title,
+              url: c.url,
+            },
+          ],
+        },
+      })) as SessionV1.Part[],
+    })
+
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo("u1"),
+        parts: [{ ...basePart("u1", "u1-t"), type: "text", text: "inspect" }] as SessionV1.Part[],
+      },
+      // Turn 1: imgA (oldest -> dropped by window) and imgB (duplicated later -> dropped as duplicate)
+      makeReadTurn("a1", "u1", [
+        { callID: "c1", title: "old_a.png", url: imgA },
+        { callID: "c2", title: "dup_b.png", url: imgB },
+      ]),
+      // Turn 2: imgB (latest copy -> kept) and imgC (newest -> kept)
+      makeReadTurn("a2", "u1", [
+        { callID: "c3", title: "new_b.png", url: imgB },
+        { callID: "c4", title: "new_c.png", url: imgC },
+      ]),
+    ]
+
+    const result = await MessageV2.toModelMessages(input, compatModel, { maxImages: 2 })
+    // Count file parts across all model messages
+    const fileParts: Array<{ mediaType?: string; data?: unknown }> = []
+    for (const msg of result) {
+      if (Array.isArray(msg.content)) {
+        for (const p of msg.content) {
+          if (p.type === "file") fileParts.push(p as any)
+        }
+      }
+    }
+    expect(fileParts).toHaveLength(2)
+    // Turn 1 tool outputs should have omission notes and NO synthetic attachment user message
+    const toolMsgs = result.filter((m) => m.role === "tool")
+    const serializedTool1 = JSON.stringify(toolMsgs[0])
+    expect(serializedTool1).toContain("Earlier image omitted (old_a.png): per-request limit of 2 images")
+    expect(serializedTool1).toContain("Duplicate image omitted (dup_b.png)")
+    const syntheticUserMsgs = result.filter(
+      (m) => m.role === "user" && JSON.stringify(m.content).includes(MessageV2.SYNTHETIC_ATTACHMENT_PROMPT),
+    )
+    expect(syntheticUserMsgs).toHaveLength(1)
+  })
+
+  test("omits all images cleanly with refusal notice when maxImages is 0", async () => {
+    const compatModel: Provider.Model = {
+      ...model,
+      api: { ...model.api, npm: "@ai-sdk/openai-compatible" },
+      capabilities: {
+        ...model.capabilities,
+        attachment: true,
+        input: { ...model.capabilities.input, image: true },
+      },
+    }
+    const input: SessionV1.WithParts[] = [
+      {
+        info: userInfo("u1"),
+        parts: [
+          { ...basePart("u1", "p1"), type: "text", text: "What is this?" },
+          {
+            ...basePart("u1", "p2"),
+            type: "file",
+            mime: "image/png",
+            filename: "screen.png",
+            url: "data:image/png;base64,AAAA",
+          },
+        ] as SessionV1.Part[],
+      },
+    ]
+
+    const result = await MessageV2.toModelMessages(input, compatModel, {
+      maxImages: 0,
+      mediaOmittedReason: "backend rejected image input; continuing conversation without images",
+    })
+    expect(result).toStrictEqual([
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What is this?" },
+          {
+            type: "text",
+            text: "[Image omitted (screen.png): backend rejected image input; continuing conversation without images]",
+          },
+        ],
+      },
+    ])
+  })
 })
 
 describe("session.message-v2.fromError", () => {
