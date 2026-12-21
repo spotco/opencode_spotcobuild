@@ -155,6 +155,7 @@ const layer = Layer.effect(
     const database = yield* Database.Service
     const snapshot = yield* Snapshot.Service
     const { db } = database
+    const sessionImagePolicy = new Map<SessionID, { maxImages?: number; refuseImages?: boolean }>()
     const ops = Effect.fn("SessionPrompt.ops")(function* () {
       return {
         cancel: (sessionID: SessionID) => cancel(sessionID),
@@ -235,7 +236,7 @@ const layer = Layer.effect(
           (yield* provider.getModel(input.providerID, input.modelID)))
       const msgs = onlySubtasks
         ? [{ role: "user" as const, content: subtasks.map((p) => p.prompt).join("\n") }]
-        : yield* MessageV2.toModelMessagesEffect(context, mdl)
+        : yield* MessageV2.toModelMessagesEffect(context, mdl, { stripMedia: true })
       const text = yield* llm
         .stream({
           agent: ag,
@@ -1100,6 +1101,7 @@ const layer = Layer.effect(
         let actionSeen = false
         let actionWatchdogContinuations = 0
         let outputExhaustionRecoveries = 0
+        let imageRejectionRetries = 0
         let verificationPasses = 0
         let verificationTurns = 0
         let verificationTriggered = false
@@ -1291,6 +1293,7 @@ const layer = Layer.effect(
               assistantMessage: msg,
               sessionID,
               model,
+              recoverImageRejection: imageRejectionRetries < 2,
             })
             .pipe(Effect.onInterrupt(() => finalizeInterruptedAssistant))
 
@@ -1331,6 +1334,18 @@ const layer = Layer.effect(
             yield* plugin.trigger("experimental.chat.messages.transform", {}, { messages: msgs })
 
             const cfg = yield* config.get()
+            const learnedImagePolicy = sessionImagePolicy.get(sessionID)
+            const configuredMaxImages = cfg.experimental?.max_images_per_request
+            const effectiveMaxImages = learnedImagePolicy?.refuseImages
+              ? 0
+              : learnedImagePolicy?.maxImages !== undefined
+                ? configuredMaxImages !== undefined
+                  ? Math.min(configuredMaxImages, learnedImagePolicy.maxImages)
+                  : learnedImagePolicy.maxImages
+                : configuredMaxImages
+            const mediaOmittedReason = learnedImagePolicy?.refuseImages
+              ? "backend rejected image input; continuing conversation without images"
+              : undefined
             const verificationMessages = verificationMessageWindow(msgs, verificationMessageID)
             const isVerificationTurn = verificationMessageID !== undefined
             const watchdog = cfg.experimental?.small_model_action_watchdog
@@ -1343,6 +1358,8 @@ const layer = Layer.effect(
               sys.mcp(agent, session.permission),
               MessageV2.toModelMessagesEffect(verificationMessages ?? msgs, model, {
                 omitSettledReasoning: cfg.experimental?.omit_settled_reasoning === true,
+                maxImages: effectiveMaxImages,
+                mediaOmittedReason,
               }),
             ])
             const system = [
@@ -1511,6 +1528,33 @@ const layer = Layer.effect(
               }
             }
 
+            if (result === "image_rejected" && handle.imageRejection) {
+              imageRejectionRetries++
+              const current = sessionImagePolicy.get(sessionID) ?? {}
+              const rejection = handle.imageRejection
+              if (
+                rejection.kind === "image_limit" &&
+                rejection.maxImages !== undefined &&
+                rejection.maxImages > 0 &&
+                !current.refuseImages &&
+                (effectiveMaxImages === undefined || rejection.maxImages < effectiveMaxImages)
+              ) {
+                sessionImagePolicy.set(sessionID, { ...current, maxImages: rejection.maxImages })
+                yield* Effect.logWarning("provider image limit hit; retrying with sliding window", {
+                  sessionID,
+                  maxImages: rejection.maxImages,
+                  retry: imageRejectionRetries,
+                })
+              } else {
+                sessionImagePolicy.set(sessionID, { ...current, maxImages: 0, refuseImages: true })
+                yield* Effect.logWarning("provider rejected image input; refusing images and retrying text-only", {
+                  sessionID,
+                  kind: rejection.kind,
+                  retry: imageRejectionRetries,
+                })
+              }
+              return "continue" as const
+            }
             if (result === "stop") return "break" as const
             if (result === "compact") {
               yield* compaction.create({

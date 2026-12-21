@@ -225,7 +225,7 @@ const layer = Layer.effect(
       messages: SessionV1.WithParts[]
       model: Provider.Model
     }) {
-      const msgs = yield* MessageV2.toModelMessagesEffect(input.messages, input.model)
+      const msgs = yield* MessageV2.toModelMessagesEffect(input.messages, input.model, { stripMedia: true })
       return Token.estimate(JSON.stringify(msgs))
     })
 
@@ -566,8 +566,9 @@ const layer = Layer.effect(
       if (processor.message.error) return "stop"
       if (result === "continue") {
         yield* events.publish(Event.Compacted, { sessionID: input.sessionID })
+        return "continue"
       }
-      return result
+      return "stop"
     })
 
     const create = Effect.fn("SessionCompaction.create")(function* (input: {

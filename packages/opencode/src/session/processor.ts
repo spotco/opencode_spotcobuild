@@ -19,6 +19,7 @@ import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
+import { ProviderError } from "@/provider/error"
 import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
@@ -28,10 +29,11 @@ import { Usage, type LLMEvent } from "@opencode-ai/llm"
 import { codeModeMcpToolCalls, isInspectionToolName, isMcpToolName, isProgressAction } from "./small-model-behavior"
 
 const DOOM_LOOP_THRESHOLD = 3
-export type Result = "compact" | "stop" | "continue"
+export type Result = "compact" | "stop" | "continue" | "image_rejected"
 
 export interface Handle {
   readonly message: SessionV1.Assistant
+  readonly imageRejection?: ProviderError.ImageRejection
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: SessionV1.ToolPart) => SessionV1.ToolPart,
@@ -64,6 +66,7 @@ type Input = {
   assistantMessage: SessionV1.Assistant
   sessionID: SessionID
   model: Provider.Model
+  recoverImageRejection?: boolean
 }
 
 export interface Interface {
@@ -83,6 +86,7 @@ interface ProcessorContext extends Input {
   snapshot: string | undefined
   blocked: boolean
   needsCompaction: boolean
+  imageRejection: ProviderError.ImageRejection | undefined
   currentText: SessionV1.TextPart | undefined
   reasoningMap: Record<string, SessionV1.ReasoningPart>
   actionCallIDs: Set<string>
@@ -134,6 +138,7 @@ const layer = Layer.effect(
         snapshot: initialSnapshot,
         blocked: false,
         needsCompaction: false,
+        imageRejection: undefined,
         currentText: undefined,
         reasoningMap: {},
         actionCallIDs: new Set(),
@@ -756,6 +761,13 @@ const layer = Layer.effect(
           stack: e instanceof Error ? e.stack : undefined,
         })
         const error = parse(e)
+        if (input.recoverImageRejection) {
+          const imageRejection = ProviderError.parseImageRejectionFromError(error)
+          if (imageRejection) {
+            ctx.imageRejection = imageRejection
+            return
+          }
+        }
         if (SessionV1.ContextOverflowError.isInstance(error)) {
           if ((yield* config.get()).compaction?.auto === false && !ctx.assistantMessage.summary) {
             ctx.assistantMessage.error = error
@@ -782,6 +794,7 @@ const layer = Layer.effect(
           messageID: input.assistantMessage.id,
         })
         ctx.needsCompaction = false
+        ctx.imageRejection = undefined
         ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
 
         return yield* Effect.gen(function* () {
@@ -828,6 +841,7 @@ const layer = Layer.effect(
             Effect.ensuring(cleanup()),
           )
 
+          if (ctx.imageRejection) return "image_rejected"
           if (ctx.needsCompaction) return "compact"
           if (ctx.blocked || ctx.assistantMessage.error) return "stop"
           return "continue"
@@ -837,6 +851,9 @@ const layer = Layer.effect(
       return {
         get message() {
           return ctx.assistantMessage
+        },
+        get imageRejection() {
+          return ctx.imageRejection
         },
         updateToolCall,
         completeToolCall,

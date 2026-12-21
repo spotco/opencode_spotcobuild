@@ -192,4 +192,90 @@ export function parseAPICallError(input: { providerID: ProviderV2.ID; error: API
   }
 }
 
+export type ImageErrorKind = "image_limit" | "image_unsupported"
+
+export type ImageRejection = {
+  kind: ImageErrorKind
+  maxImages?: number
+}
+
+const IMAGE_LIMIT_PATTERNS = [
+  /\bat most\s+(\d+)\s+images?\b/i,
+  /\b(?:maximum|max)(?:imum)?\s+(?:of\s+)?(\d+)\s+images?\b/i,
+  /\b(?:exceed(?:s|ed)?|more than|up to|limit(?:ed)? to|supports?(?:\s+at\s+most)?)\s+(\d+)\s+images?\b/i,
+]
+
+const IMAGE_LIMIT_GENERIC_PATTERN = /\btoo many images?\b|\bimage(?:_url)?\s+limit\b/i
+
+const IMAGE_UNSUPPORTED_CODES = new Set([
+  "invalid_image",
+  "invalid_image_url",
+  "image_parse_error",
+  "unsupported_image",
+  "unsupported_image_format",
+])
+
+const IMAGE_UNSUPPORTED_PATTERNS = [
+  /\bimage_url\b.*(?:not supported|unsupported|invalid|limit|remove)/i,
+  /(?:does not support|doesn't support|not supported|cannot process|unable to process|failed to (?:decode|load|process)|unsupported).*\bimages?\b/i,
+  /\bimages?\b.*(?:not supported|unsupported|too large|disabled)/i,
+  /\b(?:multimodal|vision)\b.*(?:not supported|unsupported|disabled)/i,
+]
+
+export function parseImageRejection(input: {
+  message?: string
+  statusCode?: number
+  responseBody?: string
+}): ImageRejection | undefined {
+  if (input.statusCode !== undefined && ![400, 413, 415, 422].includes(input.statusCode)) {
+    return undefined
+  }
+  const body = json(input.responseBody)
+  const code = typeof body?.error?.code === "string" ? body.error.code.toLowerCase() : ""
+  const combined = [
+    input.message ?? "",
+    typeof body?.error?.message === "string" ? body.error.message : "",
+    typeof body?.message === "string" ? body.message : "",
+  ]
+    .filter(Boolean)
+    .join(" ")
+
+  for (const pattern of IMAGE_LIMIT_PATTERNS) {
+    const match = combined.match(pattern)
+    if (match) {
+      const parsed = Number.parseInt(match[1], 10)
+      if (Number.isFinite(parsed) && parsed >= 0) {
+        return {
+          kind: parsed === 0 ? "image_unsupported" : "image_limit",
+          maxImages: parsed,
+        }
+      }
+    }
+  }
+
+  if (IMAGE_LIMIT_GENERIC_PATTERN.test(combined)) {
+    return { kind: "image_limit" }
+  }
+
+  if (IMAGE_UNSUPPORTED_CODES.has(code) || IMAGE_UNSUPPORTED_PATTERNS.some((pattern) => pattern.test(combined))) {
+    return { kind: "image_unsupported" }
+  }
+
+  return undefined
+}
+
+export function parseImageRejectionFromError(error: unknown): ImageRejection | undefined {
+  if (!error || typeof error !== "object") return undefined
+  const err = error as {
+    name?: unknown
+    data?: { message?: unknown; statusCode?: unknown; responseBody?: unknown }
+  }
+  if (err.name !== "APIError" || !err.data || typeof err.data !== "object") return undefined
+  return parseImageRejection({
+    message: typeof err.data.message === "string" ? err.data.message : undefined,
+    statusCode: typeof err.data.statusCode === "number" ? err.data.statusCode : undefined,
+    responseBody: typeof err.data.responseBody === "string" ? err.data.responseBody : undefined,
+  })
+}
+
 export * as ProviderError from "./error"

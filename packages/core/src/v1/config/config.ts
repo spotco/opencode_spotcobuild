@@ -204,6 +204,10 @@ export const Info = Schema.Struct({
         description:
           "When true, omit finished-turn assistant reasoning from live model replay (default: false). Unfinished/current-turn reasoning is always kept.",
       }),
+      max_images_per_request: Schema.optional(NonNegativeInt).annotate({
+        description:
+          "Maximum number of image attachments included in a single LLM request (sliding window keeping the most recent images; 0 disables image replay).",
+      }),
       codemode: Schema.optional(
         Schema.Struct({
           catalog_budget: Schema.optional(NonNegativeInt).annotate({
